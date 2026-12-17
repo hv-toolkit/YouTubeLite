@@ -1,21 +1,32 @@
 package com.youtubelite.app
 
+import android.Manifest
 import android.app.Activity
 import android.app.Dialog
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
+import android.util.Log
 import android.util.Rational
 import android.view.Gravity
 import android.view.View
@@ -39,6 +50,7 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.MediaSession
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebRequestError
 
@@ -60,11 +72,85 @@ class MainActivity : Activity() {
     private var currentUrl = HOME_URL
     private var currentTitle = "YouTube Lite"
     private var backCallback: OnBackInvokedCallback? = null
+    private var activeMediaSession: MediaSession? = null
+    private var nativePort: WebExtension.Port? = null
+    private var isMediaPlaying = false
+    private var wasPlayingBeforeLeave = false
+    private var isActivityStopped = false
+    private var currentMediaArtist = "YouTube Lite"
+    private var currentDurationMs = 0L
+    private var currentPositionMs = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun sendNativeCmd(cmd: String, posSec: Double? = null, inPip: Boolean? = null, inBg: Boolean? = null) {
+        val json = JSONObject().put("cmd", cmd)
+        if (posSec != null) json.put("posSec", posSec)
+        if (inPip != null) json.put("inPip", inPip)
+        if (inBg != null) json.put("inBg", inBg)
+        runCatching { nativePort?.postMessage(json) }
+    }
+
+    private fun setPlaybackPlaying(playing: Boolean) {
+        wasPlayingBeforeLeave = playing
+        if (playing) {
+            geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            geckoSession.setActive(true)
+            sendNativeCmd("play")
+            activeMediaSession?.play()
+        } else {
+            sendNativeCmd("pause")
+            activeMediaSession?.pause()
+        }
+        if (isActivityStopped && !isInPictureInPictureMode) {
+            startOrUpdateMediaService(playing = playing)
+        }
+    }
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_TOGGLE -> {
+                    Log.d("YTL_PIP", "PIP_TOGGLE isMediaPlaying=$isMediaPlaying isPip=$isInPictureInPictureMode stopped=$isActivityStopped")
+                    setPlaybackPlaying(!isMediaPlaying)
+                }
+                MediaPlaybackService.ACTION_PLAY -> setPlaybackPlaying(true)
+                MediaPlaybackService.ACTION_PAUSE -> setPlaybackPlaying(false)
+                MediaPlaybackService.ACTION_PREV -> {
+                    if (isActivityStopped && !isInPictureInPictureMode) {
+                        geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                        geckoSession.setActive(true)
+                    }
+                    sendNativeCmd("prev")
+                    activeMediaSession?.previousTrack()
+                }
+                MediaPlaybackService.ACTION_NEXT -> {
+                    if (isActivityStopped && !isInPictureInPictureMode) {
+                        geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                        geckoSession.setActive(true)
+                    }
+                    sendNativeCmd("next")
+                    activeMediaSession?.nextTrack()
+                }
+                MediaPlaybackService.ACTION_SEEK -> {
+                    val posMs = intent.getLongExtra(MediaPlaybackService.EXTRA_SEEK_POS_MS, -1L)
+                    if (posMs >= 0) {
+                        if (isActivityStopped && !isInPictureInPictureMode) {
+                            geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                            geckoSession.setActive(true)
+                        }
+                        sendNativeCmd("seek", posMs / 1000.0)
+                        activeMediaSession?.seekTo(posMs / 1000.0, true)
+                    }
+                }
+            }
+        }
+    }
 
     companion object {
         private const val HOME_URL = "https://m.youtube.com"
         private const val EXT_URI = "resource://android/assets/yt_adblock/"
         private const val EXT_ID = "yt-adblock@youtubelite.app"
+        private const val ACTION_PIP_TOGGLE = "com.youtubelite.app.PIP_TOGGLE"
 
         @Volatile
         private var sharedRuntime: GeckoRuntime? = null
@@ -138,6 +224,21 @@ class MainActivity : Activity() {
         setupGecko()
         registerBackHandler()
 
+        val mediaFilter = IntentFilter().apply {
+            addAction(ACTION_PIP_TOGGLE)
+            addAction(MediaPlaybackService.ACTION_PLAY)
+            addAction(MediaPlaybackService.ACTION_PAUSE)
+            addAction(MediaPlaybackService.ACTION_PREV)
+            addAction(MediaPlaybackService.ACTION_NEXT)
+            addAction(MediaPlaybackService.ACTION_SEEK)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(pipReceiver, mediaFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(pipReceiver, mediaFilter)
+        }
+
         val initialUrl = extractTargetUrl(intent) ?: HOME_URL
         if (isNetworkAvailable()) {
             geckoSession.loadUri(initialUrl)
@@ -146,7 +247,13 @@ class MainActivity : Activity() {
         }
 
         AppUpdater.showCreditDialog(this)
-        AppUpdater.checkForUpdate(this, currentVersionCode = 4)
+        AppUpdater.checkForUpdate(this, currentVersionCode = 5)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 102)
+        }
     }
 
     private fun isNetworkAvailable(): Boolean {
@@ -536,6 +643,10 @@ class MainActivity : Activity() {
 
     private fun attachExtensionMessageDelegate(ext: WebExtension) {
         ext.setMessageDelegate(object : WebExtension.MessageDelegate {
+            override fun onConnect(port: WebExtension.Port) {
+                nativePort = port
+            }
+
             override fun onMessage(
                 nativeApp: String,
                 message: Any,
@@ -613,6 +724,7 @@ class MainActivity : Activity() {
             ) {
                 if (!url.isNullOrBlank()) {
                     currentUrl = url
+                    updatePipParams()
                 }
             }
 
@@ -646,8 +758,117 @@ class MainActivity : Activity() {
             }
         }
 
+        geckoSession.permissionDelegate = object : GeckoSession.PermissionDelegate {
+            override fun onContentPermissionRequest(
+                session: GeckoSession,
+                perm: GeckoSession.PermissionDelegate.ContentPermission
+            ): GeckoResult<Int>? {
+                val decision = if (
+                    perm.permission == GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE ||
+                    perm.permission == GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE
+                ) {
+                    GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                } else {
+                    GeckoSession.PermissionDelegate.ContentPermission.VALUE_PROMPT
+                }
+                return GeckoResult.fromValue(decision)
+            }
+        }
+
+        geckoSession.mediaSessionDelegate = object : MediaSession.Delegate {
+            override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
+                activeMediaSession = mediaSession
+            }
+
+            override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
+                if (activeMediaSession === mediaSession) {
+                    activeMediaSession = null
+                }
+                isMediaPlaying = false
+            }
+
+            override fun onMetadata(
+                session: GeckoSession,
+                mediaSession: MediaSession,
+                meta: MediaSession.Metadata
+            ) {
+                if (!meta.title.isNullOrBlank()) currentTitle = meta.title!!
+                if (!meta.artist.isNullOrBlank()) currentMediaArtist = meta.artist!!
+            }
+
+            override fun onPositionState(
+                session: GeckoSession,
+                mediaSession: MediaSession,
+                state: MediaSession.PositionState
+            ) {
+                val prevPos = currentPositionMs
+                if (state.duration > 0) currentDurationMs = (state.duration * 1000.0).toLong()
+                if (state.position >= 0) currentPositionMs = (state.position * 1000.0).toLong()
+                if (isActivityStopped && !isInPictureInPictureMode && kotlin.math.abs(currentPositionMs - prevPos) > 2500L) {
+                    startOrUpdateMediaService(playing = isMediaPlaying)
+                }
+            }
+
+            override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
+                Log.d("YTL_PIP", "media.onPlay isPip=$isInPictureInPictureMode stopped=$isActivityStopped")
+                activeMediaSession = mediaSession
+                isMediaPlaying = true
+                wasPlayingBeforeLeave = true
+                session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                updatePipParams()
+                if (isActivityStopped && !isInPictureInPictureMode) {
+                    startOrUpdateMediaService(playing = true)
+                }
+            }
+
+            override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
+                Log.d("YTL_PIP", "media.onPause isPip=$isInPictureInPictureMode stopped=$isActivityStopped")
+                isMediaPlaying = false
+                updatePipParams()
+                if (isActivityStopped && !isInPictureInPictureMode) {
+                    startOrUpdateMediaService(playing = false)
+                }
+            }
+
+            override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
+                isMediaPlaying = false
+                wasPlayingBeforeLeave = false
+                session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                updatePipParams()
+            }
+        }
+
         geckoSession.open(runtime)
         geckoView.setSession(geckoSession)
+    }
+
+    private fun createPipAction(requestCode: Int, action: String, iconRes: Int, title: String): RemoteAction {
+        val pendingIntent = PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            Intent(action).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return RemoteAction(Icon.createWithResource(this, iconRes), title, title, pendingIntent)
+    }
+
+    private fun buildPipParams(): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val prevAction = createPipAction(2, MediaPlaybackService.ACTION_PREV, R.drawable.ic_pip_prev, "Previous")
+        val toggleIcon = if (isMediaPlaying) R.drawable.ic_pip_pause else R.drawable.ic_pip_play
+        val toggleTitle = if (isMediaPlaying) "Pause" else "Play"
+        val toggleAction = createPipAction(1, ACTION_PIP_TOGGLE, toggleIcon, toggleTitle)
+        val nextAction = createPipAction(3, MediaPlaybackService.ACTION_NEXT, R.drawable.ic_pip_next, "Next")
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(listOf(prevAction, toggleAction, nextAction))
+            .build()
+    }
+
+    private fun updatePipParams() {
+        if (!isInPictureInPictureMode) return
+        val params = buildPipParams() ?: return
+        runCatching { setPictureInPictureParams(params) }
     }
 
     private fun registerBackHandler() {
@@ -695,10 +916,11 @@ class MainActivity : Activity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isWatchingVideo() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9))
-                .build()
+        Log.d("YTL_PIP", "onUserLeaveHint watching=${isWatchingVideo()} playing=$isMediaPlaying")
+        if (isWatchingVideo()) {
+            geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            geckoSession.setActive(true)
+            val params = buildPipParams() ?: return
             enterPictureInPictureMode(params)
         }
     }
@@ -708,11 +930,28 @@ class MainActivity : Activity() {
         newConfig: Configuration?
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        Log.d("YTL_PIP", "onPipChanged isPip=$isInPictureInPictureMode wasPlaying=$wasPlayingBeforeLeave isPlaying=$isMediaPlaying")
+        sendNativeCmd("pip", inPip = isInPictureInPictureMode)
         if (isInPictureInPictureMode) {
+            stopService(Intent(this, MediaPlaybackService::class.java))
             progressBar.visibility = View.GONE
             rootLayout.setPadding(0, 0, 0, 0)
+            geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            geckoSession.setActive(true)
+            if (wasPlayingBeforeLeave) {
+                for (delayMs in longArrayOf(150L, 450L)) {
+                    mainHandler.postDelayed({
+                        if (isInPictureInPictureMode && wasPlayingBeforeLeave && !isMediaPlaying) {
+                            Log.d("YTL_PIP", "retry play at ${delayMs}ms")
+                            activeMediaSession?.play()
+                        }
+                    }, delayMs)
+                }
+            }
         } else {
             rootLayout.requestApplyInsets()
+            geckoView.requestFocus()
+            geckoSession.setActive(true)
         }
     }
 
@@ -721,26 +960,69 @@ class MainActivity : Activity() {
         handleBackNavigation()
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (isWatchingVideo()) {
+            geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            geckoSession.setActive(true)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        isActivityStopped = false
+        sendNativeCmd("bg", inBg = false)
+        geckoSession.setActive(true)
         stopService(Intent(this, MediaPlaybackService::class.java))
+    }
+
+    private fun extractYouTubeVideoId(url: String): String? {
+        val uri = Uri.parse(url)
+        uri.getQueryParameter("v")?.let { if (it.isNotBlank()) return it }
+        val segs = uri.pathSegments
+        val shortsIdx = segs.indexOf("shorts")
+        if (shortsIdx >= 0 && shortsIdx + 1 < segs.size) return segs[shortsIdx + 1]
+        if (uri.host?.contains("youtu.be") == true && segs.isNotEmpty()) return segs[0]
+        return null
+    }
+
+    private fun startOrUpdateMediaService(playing: Boolean) {
+        val serviceIntent = Intent(this, MediaPlaybackService::class.java).apply {
+            putExtra(MediaPlaybackService.EXTRA_TITLE, currentTitle)
+            putExtra(MediaPlaybackService.EXTRA_ARTIST, currentMediaArtist)
+            putExtra(MediaPlaybackService.EXTRA_VIDEO_ID, extractYouTubeVideoId(currentUrl))
+            putExtra(MediaPlaybackService.EXTRA_PLAYING, playing)
+            putExtra(MediaPlaybackService.EXTRA_DURATION_MS, currentDurationMs)
+            putExtra(MediaPlaybackService.EXTRA_POSITION_MS, currentPositionMs)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        isActivityStopped = true
+        sendNativeCmd("bg", inBg = true)
         if (!isFinishing && isWatchingVideo()) {
-            val serviceIntent = Intent(this, MediaPlaybackService::class.java).apply {
-                putExtra(MediaPlaybackService.EXTRA_TITLE, currentTitle)
+            geckoSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            geckoSession.setActive(true)
+            if (wasPlayingBeforeLeave) {
+                mainHandler.postDelayed({
+                    if (!isFinishing && wasPlayingBeforeLeave && !isMediaPlaying) {
+                        sendNativeCmd("play")
+                        activeMediaSession?.play()
+                    }
+                }, 300)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent)
-            } else {
-                startService(serviceIntent)
-            }
+            startOrUpdateMediaService(playing = isMediaPlaying || wasPlayingBeforeLeave)
         }
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(pipReceiver) }
         stopService(Intent(this, MediaPlaybackService::class.java))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }

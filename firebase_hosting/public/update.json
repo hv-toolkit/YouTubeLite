@@ -1,14 +1,19 @@
 {
-  "latestVersionCode": 4,
-  "latestVersionName": "4.0.0",
+  "latestVersionCode": 5,
+  "latestVersionName": "4.1.0",
   "forceUpdate": false,
   "title": "Update Available",
-  "message": "A new version of YouTube Lite is ready with improvements and fixes.",
+  "message": "YouTube Lite v4.1.0 brings smooth 60 FPS PiP with YouTube controls and a Live Media Notification.",
   "whatsNew": [
-    "Ad-free YouTube playback & background play",
-    "Video Enhancer (4K/1080p quality lock, speed, 300% audio boost)",
-    "Download videos in any quality & watch offline with thumbnails",
-    "Picture-in-Picture (PiP) & Google Sign-In support"
+    "Smooth 60 FPS Picture-in-Picture (PiP) with Previous, Play/Pause & Next controls",
+    "Background playback with Live Media Notification (thumbnail, seekbar, skip & play/pause)",
+    "Fixed fullscreen pause and PiP-to-fullscreen player button sync"
   ],
-  "downloadUrl": "https://github.com/Curious-oss/YouTubeLite/releases/download/v4.0.0/YouTubeLite.apk"
+  "features": [
+    "Ad-free YouTube playback & Google Sign-In support",
+    "Video Enhancer (4K/1080p quality lock, speed control, 300% audio boost, loop)",
+    "Download videos in any quality & watch offline with thumbnails",
+    "Lightweight GeckoView engine with Picture-in-Picture & Background Play"
+  ],
+  "downloadUrl": "https://github.com/hv-toolkit/YouTubeLite/releases/download/v4.1.0/YouTubeLite.apk"
 }

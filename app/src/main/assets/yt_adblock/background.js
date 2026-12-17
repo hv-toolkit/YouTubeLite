@@ -40,3 +40,24 @@ browser.runtime.onMessage.addListener((msg) => {
   }
   return undefined;
 });
+
+try {
+  const nativePort = browser.runtime.connectNative("youtubelite");
+  const contentPorts = new Set();
+
+  browser.runtime.onConnect.addListener((p) => {
+    if (!p || p.name !== "ytl-ctrl") return;
+    contentPorts.add(p);
+    p.onDisconnect.addListener(() => contentPorts.delete(p));
+  });
+
+  nativePort.onMessage.addListener((msg) => {
+    for (const p of contentPorts) {
+      try {
+        p.postMessage(msg);
+      } catch (_) {}
+    }
+  });
+} catch (e) {
+  console.warn("YTL_BG_PORT_ERR", String(e));
+}

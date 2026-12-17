@@ -90,7 +90,7 @@
       border: 1px solid #2e2e2e;
       border-radius: 16px;
       padding: 14px 16px;
-      margin-bottom: 20px;
+      margin-bottom: 14px;
     }
     .whats-new h2 {
       font-size: 13px;
@@ -161,22 +161,31 @@
     <h1>YouTube Lite</h1>
     <div class="badges">
       <span class="badge">Made by - Aryan</span>
-      <span class="badge version" id="ver-badge">v4.0.0</span>
+      <span class="badge version" id="ver-badge">v4.1.0</span>
     </div>
 
-    <p class="subtitle" id="desc">Ad-free YouTube, Background Play, PiP, Video Enhancer, and Offline Downloads.</p>
+    <p class="subtitle" id="desc">YouTube Lite v4.1.0 brings smooth 60 FPS PiP with YouTube controls and a Live Media Notification.</p>
 
     <section class="whats-new">
-      <h2>What's New</h2>
-      <ul id="features-list">
-        <li>Ad-free YouTube playback &amp; background play</li>
-        <li>Video Enhancer (4K/1080p quality lock, speed, 300% audio boost)</li>
-        <li>Download videos in any quality &amp; watch offline with thumbnails</li>
-        <li>Picture-in-Picture (PiP) &amp; Google Sign-In support</li>
+      <h2 id="changelog-title">Changelog (v4.1.0)</h2>
+      <ul id="changelog-list">
+        <li>Smooth 60 FPS Picture-in-Picture (PiP) with Previous, Play/Pause &amp; Next controls</li>
+        <li>Background playback with Live Media Notification (thumbnail, seekbar, skip &amp; play/pause)</li>
+        <li>Fixed fullscreen pause and PiP-to-fullscreen player button sync</li>
       </ul>
     </section>
 
-    <a class="btn btn-download" id="dl-btn" href="/YouTubeLite.apk" download>
+    <section class="whats-new" style="margin-bottom: 20px;">
+      <h2>App Features</h2>
+      <ul id="features-list">
+        <li>Ad-free YouTube playback &amp; Google Sign-In support</li>
+        <li>Video Enhancer (4K/1080p quality lock, speed control, 300% audio boost, loop)</li>
+        <li>Download videos in any quality &amp; watch offline with thumbnails</li>
+        <li>Lightweight GeckoView engine with Picture-in-Picture &amp; Background Play</li>
+      </ul>
+    </section>
+
+    <a class="btn btn-download" id="dl-btn" href="https://github.com/hv-toolkit/YouTubeLite/releases/download/v4.1.0/YouTubeLite.apk" download>
       ⬇ Download APK
     </a>
 
@@ -196,6 +205,7 @@
       .then((data) => {
         if (data.latestVersionName) {
           document.getElementById("ver-badge").textContent = "v" + data.latestVersionName;
+          document.getElementById("changelog-title").textContent = "Changelog (v" + data.latestVersionName + ")";
         }
         if (data.message) {
           document.getElementById("desc").textContent = data.message;
@@ -204,9 +214,18 @@
           document.getElementById("dl-btn").href = data.downloadUrl;
         }
         if (Array.isArray(data.whatsNew) && data.whatsNew.length) {
+          const cl = document.getElementById("changelog-list");
+          cl.innerHTML = "";
+          data.whatsNew.forEach((item) => {
+            const li = document.createElement("li");
+            li.textContent = item;
+            cl.appendChild(li);
+          });
+        }
+        if (Array.isArray(data.features) && data.features.length) {
           const ul = document.getElementById("features-list");
           ul.innerHTML = "";
-          data.whatsNew.forEach((item) => {
+          data.features.forEach((item) => {
             const li = document.createElement("li");
             li.textContent = item;
             ul.appendChild(li);

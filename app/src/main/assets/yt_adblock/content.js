@@ -2,59 +2,142 @@
   if (window.__ytLiteInjected) return;
   window.__ytLiteInjected = true;
 
-  // 1. Background playback & ad-stripping in page context
-  const script = document.createElement("script");
-  script.textContent = `
-    (function() {
-      if (window.__ytLitePageHooked) return;
-      window.__ytLitePageHooked = true;
+  // 1. Background playback & ad-stripping via Gecko wrappedJSObject (bypasses page CSP cleanly)
+  try {
+    const win = window.wrappedJSObject || window;
+    const doc = document.wrappedJSObject || document;
+    const docProto = (win.Document && win.Document.prototype) || doc;
+    const defineProp = win.Object ? win.Object.defineProperty : Object.defineProperty;
+    const exp = typeof exportFunction === "function" ? exportFunction : (fn) => fn;
 
+    const falseGetter = exp(() => false, win);
+    const visibleGetter = exp(() => "visible", win);
+
+    const descFalse = new win.Object();
+    descFalse.get = falseGetter;
+    descFalse.configurable = true;
+    descFalse.enumerable = true;
+
+    const descVisible = new win.Object();
+    descVisible.get = visibleGetter;
+    descVisible.configurable = true;
+    descVisible.enumerable = true;
+
+    for (const target of [docProto, doc]) {
       try {
-        Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
-        Object.defineProperty(document, 'webkitHidden', { get: () => false, configurable: true });
-        Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
-        const stopVis = (e) => { e.stopImmediatePropagation(); };
-        window.addEventListener('visibilitychange', stopVis, true);
-        document.addEventListener('visibilitychange', stopVis, true);
-        window.addEventListener('webkitvisibilitychange', stopVis, true);
-        document.addEventListener('webkitvisibilitychange', stopVis, true);
-        window.addEventListener('pagehide', stopVis, true);
-      } catch (_) {}
-
-      function stripAds(obj) {
-        if (!obj || typeof obj !== 'object') return obj;
-        if ('adPlacements' in obj) obj.adPlacements = [];
-        if ('playerAds' in obj) obj.playerAds = [];
-        if ('adSlots' in obj) obj.adSlots = [];
-        return obj;
+        defineProp(target, "hidden", descFalse);
+        defineProp(target, "webkitHidden", descFalse);
+        defineProp(target, "visibilityState", descVisible);
+      } catch (err) {
+        console.warn("YTL_VIS_ERR", String(err));
       }
+    }
 
-      const origParse = JSON.parse;
-      JSON.parse = function(text, reviver) {
-        return stripAds(origParse.call(this, text, reviver));
-      };
+    const stopVis = exp((e) => {
+      e.stopImmediatePropagation();
+    }, win);
+    win.addEventListener("visibilitychange", stopVis, true);
+    doc.addEventListener("visibilitychange", stopVis, true);
+    win.addEventListener("webkitvisibilitychange", stopVis, true);
+    doc.addEventListener("webkitvisibilitychange", stopVis, true);
+    win.addEventListener("pagehide", stopVis, true);
+    win.addEventListener("blur", stopVis, true);
+    doc.addEventListener("blur", stopVis, true);
 
-      const origJson = Response.prototype.json;
-      Response.prototype.json = function() {
-        return origJson.call(this).then(stripAds);
-      };
+    const hasFocusTrue = exp(() => true, win);
+    try {
+      docProto.hasFocus = hasFocusTrue;
+      doc.hasFocus = hasFocusTrue;
+    } catch (_) {}
 
-      window.__ytLiteApplyQuality = function(q) {
-        try {
-          const player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
-          if (!player || !q || q === 'auto') return;
-          if (typeof player.setPlaybackQualityRange === 'function') {
-            player.setPlaybackQualityRange(q, q);
+    let allowNativePause = false;
+    let origVideoPause = null;
+    let nativeInPip = null;
+    let nativeInBg = false;
+
+    try {
+      const mediaProto = win.HTMLMediaElement && win.HTMLMediaElement.prototype;
+      if (mediaProto && mediaProto.pause) {
+        const origPause = mediaProto.pause;
+        origVideoPause = origPause;
+        mediaProto.pause = exp(function() {
+          const isFs = !!(doc.fullscreenElement || doc.webkitFullscreenElement);
+          const isSmallPipSize = win.innerHeight > 0 && win.innerHeight < 340 && win.innerWidth < 500;
+          const isPip = !isFs && isSmallPipSize && nativeInPip !== false;
+          if ((isPip || nativeInBg) && !allowNativePause) {
+            return;
           }
-          if (typeof player.setPlaybackQuality === 'function') {
-            player.setPlaybackQuality(q);
+          allowNativePause = false;
+          return origPause.call(this);
+        }, win);
+      }
+    } catch (_) {}
+
+    if (window === window.top && typeof browser !== "undefined" && browser.runtime && browser.runtime.connect) {
+      try {
+        const port = browser.runtime.connect({ name: "ytl-ctrl" });
+        port.onMessage.addListener((msg) => {
+          if (!msg || !msg.cmd) return;
+          if (msg.cmd === "bg") {
+            nativeInBg = !!msg.inBg;
+            return;
           }
-        } catch (_) {}
-      };
-    })();
-  `;
-  (document.head || document.documentElement).appendChild(script);
-  script.remove();
+          if (msg.cmd === "pip") {
+            nativeInPip = !!msg.inPip;
+            document.documentElement.classList.toggle("ytl-pip", nativeInPip);
+            if (!nativeInPip) {
+              const v = doc.querySelector("video");
+              if (v && !v.paused) {
+                v.dispatchEvent(new win.Event("play"));
+                v.dispatchEvent(new win.Event("playing"));
+              }
+            }
+            return;
+          }
+          const v = doc.querySelector("video");
+          if (msg.cmd === "pause") {
+            allowNativePause = true;
+            if (v && origVideoPause) {
+              origVideoPause.call(v);
+            } else if (v) {
+              v.pause();
+            }
+            setTimeout(() => { allowNativePause = false; }, 300);
+          } else if (msg.cmd === "play") {
+            if (v) v.play();
+          } else if (msg.cmd === "next") {
+            const btn = doc.querySelector(".ytp-next-button, button[aria-label*='Next' i], a.ytp-next-button");
+            if (btn) btn.click();
+          } else if (msg.cmd === "prev") {
+            const btn = doc.querySelector(".ytp-prev-button, button[aria-label*='Previous' i], a.ytp-prev-button");
+            if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+              btn.click();
+            } else if (v && v.currentTime > 3) {
+              v.currentTime = 0;
+            } else {
+              history.back();
+            }
+          } else if (msg.cmd === "seek" && typeof msg.posSec === "number") {
+            if (v) v.currentTime = msg.posSec;
+          }
+        });
+      } catch (_) {}
+    }
+  } catch (_) {}
+
+  function applyPlayerQuality(q) {
+    try {
+      const doc = document.wrappedJSObject || document;
+      const player = doc.getElementById("movie_player") || doc.querySelector(".html5-video-player");
+      if (!player || !q || q === "auto") return;
+      if (typeof player.setPlaybackQualityRange === "function") {
+        player.setPlaybackQualityRange(q, q);
+      }
+      if (typeof player.setPlaybackQuality === "function") {
+        player.setPlaybackQuality(q);
+      }
+    } catch (_) {}
+  }
 
   // 2. Native YouTube-themed styles
   const style = document.createElement("style");
@@ -187,6 +270,45 @@
       color: #fff !important;
       font-weight: 700;
     }
+    html.ytl-pip, html.ytl-pip body {
+      overflow: hidden !important;
+      background: #000 !important;
+    }
+    html.ytl-pip * {
+      animation: none !important;
+      transition: none !important;
+    }
+    html.ytl-pip #header-bar,
+    html.ytl-pip ytm-mobile-topbar-renderer,
+    html.ytl-pip ytm-pivot-bar-renderer,
+    html.ytl-pip ytm-watch-metadata,
+    html.ytl-pip ytm-item-section-renderer,
+    html.ytl-pip .ytp-chrome-top,
+    html.ytl-pip .ytp-chrome-bottom,
+    html.ytl-pip .player-controls-content,
+    html.ytl-pip #ytl-enhancer-backdrop {
+      display: none !important;
+    }
+    html.ytl-pip #player-container-id,
+    html.ytl-pip .player-container,
+    html.ytl-pip .html5-video-player {
+      position: fixed !important;
+      inset: 0 !important;
+      width: 100vw !important;
+      height: 100vh !important;
+      max-width: 100vw !important;
+      max-height: 100vh !important;
+      z-index: 2147483647 !important;
+      background: #000 !important;
+    }
+    html.ytl-pip video {
+      position: fixed !important;
+      inset: 0 !important;
+      width: 100vw !important;
+      height: 100vh !important;
+      object-fit: contain !important;
+      background: #000 !important;
+    }
   `;
   (document.head || document.documentElement).appendChild(style);
 
@@ -238,10 +360,7 @@
 
     if (q !== "auto" && q !== lastQualityApplied) {
       lastQualityApplied = q;
-      const s = document.createElement("script");
-      s.textContent = "window.__ytLiteApplyQuality && window.__ytLiteApplyQuality('" + q + "');";
-      (document.head || document.documentElement).appendChild(s);
-      s.remove();
+      applyPlayerQuality(q);
     }
   }
 
@@ -466,11 +585,26 @@
     }
   }
 
+  function updatePipLayout() {
+    const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    const isWatch = location.pathname.startsWith("/watch") || location.pathname.startsWith("/shorts");
+    const isSmallPipSize = window.innerHeight > 0 && window.innerHeight < 340 && window.innerWidth < 500;
+    const isPipWindow = !isFs && isWatch && isSmallPipSize && nativeInPip !== false;
+    document.documentElement.classList.toggle("ytl-pip", isPipWindow);
+  }
+
+  window.addEventListener("resize", updatePipLayout);
+
   window.addEventListener("yt-navigate-finish", () => {
     lastQualityApplied = "";
     applyEnhancer();
     injectActionBarDownload();
     injectIntoYouTab();
+    updatePipLayout();
+    setTimeout(() => {
+      injectActionBarDownload();
+      injectIntoYouTab();
+    }, 800);
   });
 
   document.addEventListener("click", () => {
@@ -483,10 +617,6 @@
     if (location.pathname.startsWith("/watch") || location.pathname.startsWith("/shorts")) {
       skipVideoAd();
       applyEnhancer();
-      injectActionBarDownload();
-      injectIntoSettingsSheet();
-    } else if (location.pathname.startsWith("/feed/")) {
-      injectIntoYouTab();
     }
-  }, 600);
+  }, 1500);
 })();
